@@ -254,12 +254,12 @@ final class NativeHDRPlayback {
         if result.usedModel { images[.enhanced] = result.enhanced; images[.identity] = result.identity }
         if let upscaled = result.upscaled { images[.upscaled] = upscaled }
         var textures: [HDRInspectorStage: any MTLTexture] = [:]
-        var owners: [AnyObject] = [result.source, packedOutput]
+        var owners: [AnyObject] = [result.source, packedOutput.buffer]
         var copies: [HDRInspectorStage: (Data, Int, Int)] = [:]
         for (stage, image) in images {
             let packed = image === result.output ? packedOutput : try await pack(image)
             let (view, metal) = try texture(packed)
-            textures[stage] = metal; owners += [packed, view]
+            textures[stage] = metal; owners += [packed.buffer, view]
             copies[stage] = (image.copyRGBData(), image.width, image.height)
         }
         let probeData = copies
