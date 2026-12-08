@@ -94,7 +94,14 @@ final class NativeHDRPlayback {
     var onFinish: ((Result<HDRHarnessReport, any Error>) -> Void)?
     /// Set while the inspector is visible. Each processed frame then also packs
     /// every stage image, which costs extra GPU work and memory per frame.
-    var onInspectorFrame: ((HDRInspectorFrame) -> Void)?
+    var onInspectorFrame: ((HDRInspectorFrame) -> Void)? {
+        didSet { if onInspectorFrame != nil { refreshInspector() } }
+    }
+    /// The last processed frame and its presented buffer, kept so the inspector
+    /// can open on the current picture while paused or after playback ends.
+    private var latest: (result: NativeHDRProcessedFrame, packed: MLXPixelBuffer)?
+    private var inspectorPacking = false
+    private var writers: [String: MLXPixelBufferWriter] = [:]
     private let surface: HDRMetalView
     private let options: HDRHarnessOptions
     private var textureCache: CVMetalTextureCache
@@ -108,7 +115,7 @@ final class NativeHDRPlayback {
     }
 
     func load(_ url: URL) {
-        task?.cancel(); generation &+= 1; paused = false; surface.clear()
+        task?.cancel(); generation &+= 1; paused = false; surface.clear(); latest = nil
         let currentGeneration = generation
         task = Task { [weak self] in
             guard let self else { return }
@@ -139,12 +146,6 @@ final class NativeHDRPlayback {
         onStatus?("Importing HDR original…")
         let reader = try await NativeHDRVideoReader(url: url, sourceID: url.standardizedFileURL.path,
                                                     generation: generation)
-        var writers: [String: MLXPixelBufferWriter] = [:]
-        func pack(_ image: MLXVideoFrame) async throws -> MLXPixelBuffer {
-            let key = "\(image.width)x\(image.height)"
-            if writers[key] == nil { writers[key] = try MLXPixelBufferWriter(width: image.width, height: image.height, halfOutput: true) }
-            return try await writers[key]!.write(image)
-        }
         let processor: NativeHDRProcessor? = try options.processes ? NativeHDRProcessor(configuration: .init(
             modelURL: options.modelURL, processingWidth: options.processingSize?.width,
             processingHeight: options.processingSize?.height,
@@ -162,8 +163,11 @@ final class NativeHDRPlayback {
             let packed = try await pack(presented)
             try Task.checkCancellation()
             let frame = try surfaceFrame(imported, packed: packed)
-            if let processed, onInspectorFrame != nil {
-                onInspectorFrame?(try await inspectorFrame(processed, packedOutput: packed, pack: pack))
+            if let processed {
+                latest = (processed, packed)
+                if onInspectorFrame != nil, !inspectorPacking {
+                    onInspectorFrame?(try await inspectorFrame(processed, packedOutput: packed))
+                }
             }
             sourceDimensions = [imported.original.width, imported.original.height]
             decoded += 1
@@ -240,6 +244,21 @@ final class NativeHDRPlayback {
         return (view, texture)
     }
 
+    private func pack(_ image: MLXVideoFrame) async throws -> MLXPixelBuffer {
+        let key = "\(image.width)x\(image.height)"
+        if writers[key] == nil { writers[key] = try MLXPixelBufferWriter(width: image.width, height: image.height, halfOutput: true) }
+        return try await writers[key]!.write(image)
+    }
+
+    /// Shows the latest processed frame without processing or resuming playback.
+    private func refreshInspector() {
+        guard let latest, !inspectorPacking else { return }
+        Task { [weak self] in
+            guard let self, let frame = try? await inspectorFrame(latest.result, packedOutput: latest.packed) else { return }
+            onInspectorFrame?(frame)
+        }
+    }
+
     private static func stageSeconds(_ result: NativeHDRProcessedFrame) -> [(String, Double)] {
         let t = result.timings
         return [("proxy", t.proxySeconds), ("motion", t.motionSeconds), ("inference", t.inferenceSeconds),
@@ -248,8 +267,9 @@ final class NativeHDRPlayback {
 
     /// Packs every stage of one processed frame for the inspector. The probe
     /// reads CPU copies taken here, so pointing at a pixel never touches the GPU.
-    private func inspectorFrame(_ result: NativeHDRProcessedFrame, packedOutput: MLXPixelBuffer,
-                                pack: (MLXVideoFrame) async throws -> MLXPixelBuffer) async throws -> HDRInspectorFrame {
+    private func inspectorFrame(_ result: NativeHDRProcessedFrame, packedOutput: MLXPixelBuffer) async throws -> HDRInspectorFrame {
+        inspectorPacking = true
+        defer { inspectorPacking = false }
         var images: [HDRInspectorStage: MLXVideoFrame] = [.original: result.original, .proxy: result.proxy]
         if result.usedModel { images[.enhanced] = result.enhanced; images[.identity] = result.identity }
         if let upscaled = result.upscaled { images[.upscaled] = upscaled }
@@ -269,7 +289,8 @@ final class NativeHDRPlayback {
         if result.historyReset { notes.append("history reset on this frame") }
         return HDRInspectorFrame(textures: textures, owner: owners as NSArray, frameIndex: Int(metadata.frameIndex),
             timeSeconds: metadata.time.seconds, referenceWhiteNits: metadata.color.referenceWhiteNits,
-            pixelAspectRatio: metadata.pixelAspectRatio, stageSeconds: Self.stageSeconds(result), notes: notes) { stage, point in
+            pixelAspectRatio: metadata.pixelAspectRatio, crop: Self.normalizedCrop(metadata.crop, result.original),
+            transform: metadata.transform, stageSeconds: Self.stageSeconds(result), notes: notes) { stage, point in
             guard let (data, width, height) = probeData[stage] else { return nil }
             let x = min(width - 1, max(0, Int(point.x * Double(width))))
             let y = min(height - 1, max(0, Int(point.y * Double(height))))
@@ -279,6 +300,12 @@ final class NativeHDRPlayback {
                 return SIMD3(values[i], values[i + 1], values[i + 2])
             }
         }
+    }
+
+    private static func normalizedCrop(_ crop: CGRect, _ original: MLXVideoFrame) -> CGRect {
+        guard !crop.isEmpty else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        let w = CGFloat(original.width), h = CGFloat(original.height)
+        return CGRect(x: crop.minX / w, y: crop.minY / h, width: crop.width / w, height: crop.height / h)
     }
 
     private func surfaceFrame(_ frame: MLXHDRFrame, packed: MLXPixelBuffer) throws -> HDRSurfaceFrame {
@@ -304,7 +331,8 @@ final class NativeHDRPlayback {
         return HDRSurfaceFrame(texture: texture, owner: owner, time: metadata.time, duration: metadata.duration,
             sourceID: metadata.sourceID, frameIndex: Int(metadata.frameIndex), generation: metadata.generation,
             crop: crop, transform: transform, pixelAspectRatio: metadata.pixelAspectRatio,
-            referenceWhiteNits: metadata.color.referenceWhiteNits, sourceColor: sourceColor)
+            referenceWhiteNits: metadata.color.referenceWhiteNits, sourceColor: sourceColor,
+            contentKind: options.processes ? "processed" : "original")
     }
 }
 

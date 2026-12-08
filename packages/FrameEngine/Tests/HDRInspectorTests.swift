@@ -71,3 +71,14 @@ func inspectorDifferenceIsZeroForIdenticalStagesAndZoomKeepsCentre() async throw
     #expect(HDRInspectorRenderer.imagePoint(SIMD2(0.5, 0.5), state: state, fit: fit) == SIMD2(0.5, 0.5))
     #expect(HDRInspectorRenderer.imagePoint(SIMD2(1, 1), state: state, fit: fit) == SIMD2(0.625, 0.625))
 }
+
+@Test func inspectorMapsRotatedAndCroppedPictureToTexture() {
+    // Same quarter turn as the HDRSurface geometry test: source (x, y) shows at (-y, x).
+    let frame = HDRInspectorFrame(textures: [:], owner: NSObject(), frameIndex: 0, timeSeconds: 0,
+        crop: CGRect(x: 0.5, y: 0, width: 0.5, height: 1),
+        transform: CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: 2, ty: 0))
+    #expect(frame.swapsAxes)
+    #expect(frame.textureCoordinate(SIMD2(0, 0)) == SIMD2(0.5, 1))
+    #expect(frame.textureCoordinate(SIMD2(1, 0)) == SIMD2(0.5, 0))
+    #expect(frame.textureCoordinate(SIMD2(0.5, 0.5)) == SIMD2(0.75, 0.5))
+}

@@ -56,7 +56,22 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
         configuration.userContentController.add(self, name: "player")
         controls = WKWebView(frame: .zero, configuration: configuration)
         controls.navigationDelegate = self
-        stack = NSStackView(views: [video, controls])
+        // The video view stays in the window while the inspector is shown, so its
+        // presentation, captures and report keep reading the real screen's EDR state.
+        // NSStackView detaches hidden views, so both live in a plain container.
+        let surfaces = NSView()
+        for view in [video!, inspector!] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            surfaces.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: surfaces.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: surfaces.trailingAnchor),
+                view.topAnchor.constraint(equalTo: surfaces.topAnchor),
+                view.bottomAnchor.constraint(equalTo: surfaces.bottomAnchor),
+            ])
+        }
+        inspector.isHidden = true
+        stack = NSStackView(views: [surfaces, controls])
         stack.orientation = .vertical
         stack.spacing = 0
         stack.alignment = .width
@@ -87,37 +102,23 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
 
     /// Swaps the video surface for the stage inspector in the same window.
     @objc private func toggleInspector() {
-        let showing = inspector.superview != nil
-        if showing {
+        if !inspector.isHidden {
             player.onInspectorFrame = nil
-            stack.removeView(inspector)
-            stack.insertView(video, at: 0, in: .top)
+            inspector.isHidden = true
+            video.isHidden = false
+            window.makeFirstResponder(nil)
             video.updateDisplay()
         } else {
             guard options.processes else {
                 setStatus("Inspector needs --model and/or --vsr; this run shows the original only")
                 return
             }
-            stack.removeView(video)
-            stack.insertView(inspector, at: 0, in: .top)
+            video.isHidden = true
+            inspector.isHidden = false
             player.onInspectorFrame = { [weak self] frame in self?.inspector.show(frame) }
             window.makeFirstResponder(inspector)
             inspector.updateDisplay()
         }
-    }
-
-    @objc private func openVideo() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.movie, .video]
-        panel.allowsMultipleSelection = false
-        panel.beginSheetModal(for: window) { [weak self] result in
-            if result == .OK, let url = panel.url { self?.load(url) }
-        }
-    }
-
-    private func load(_ url: URL) {
-        window.title = "\(url.lastPathComponent) · \(options.processes ? "Processed" : "Original") HDR / EDR harness"
-        player.load(url)
     }
 
     @objc private func displayChanged() { video.updateDisplay(); inspector.updateDisplay() }

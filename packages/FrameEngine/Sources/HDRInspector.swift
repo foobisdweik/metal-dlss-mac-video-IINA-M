@@ -32,6 +32,12 @@ public struct HDRInspectorFrame: @unchecked Sendable {
     public let timeSeconds: Double
     public let referenceWhiteNits: Float
     public let pixelAspectRatio: Double
+    /// Visible part of every stage, normalized to its texture (0–1).
+    public let crop: CGRect
+    /// Display orientation from the source transform, reduced to an axis map:
+    /// picture offset from centre = `orientation` × texture offset from centre.
+    /// Rows are ±1/0, so it covers 90° rotations and flips.
+    public let orientation: simd_double2x2
     /// Completed wall times per stage, in seconds, as reported by the pipeline.
     public let stageSeconds: [(String, Double)]
     public let notes: [String]
@@ -40,15 +46,39 @@ public struct HDRInspectorFrame: @unchecked Sendable {
 
     public init(textures: [HDRInspectorStage: any MTLTexture], owner: AnyObject, frameIndex: Int,
                 timeSeconds: Double, referenceWhiteNits: Float = 203, pixelAspectRatio: Double = 1,
+                crop: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1), transform: CGAffineTransform = .identity,
                 stageSeconds: [(String, Double)] = [], notes: [String] = [],
                 probe: (@Sendable (HDRInspectorStage, SIMD2<Double>) -> SIMD3<Float>?)? = nil) {
         self.textures = textures; self.owner = owner; self.frameIndex = frameIndex
         self.timeSeconds = timeSeconds; self.referenceWhiteNits = referenceWhiteNits
         self.pixelAspectRatio = pixelAspectRatio; self.stageSeconds = stageSeconds
+        let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+        let visible = crop.intersection(unit)
+        self.crop = visible.isNull || visible.isEmpty ? unit : visible
+        func sign(_ v: CGFloat) -> Double { abs(v) < 1e-6 ? 0 : (v > 0 ? 1 : -1) }
+        // CGAffineTransform maps (x, y) to (a x + c y, b x + d y); y points down in both spaces.
+        let axes = simd_double2x2(columns: (SIMD2(sign(transform.a), sign(transform.b)),
+                                            SIMD2(sign(transform.c), sign(transform.d))))
+        orientation = abs(axes.determinant) == 1 ? axes : matrix_identity_double2x2
         self.notes = notes; self.probe = probe
     }
 
     public var stages: [HDRInspectorStage] { HDRInspectorStage.allCases.filter { textures[$0] != nil } }
+
+    /// True when the picture's horizontal axis comes from the texture's vertical axis.
+    public var swapsAxes: Bool { orientation[0][0] == 0 }
+
+    /// Texture coordinate (0–1) of a normalized point in the displayed picture.
+    public func textureCoordinate(_ picture: SIMD2<Double>) -> SIMD2<Double> {
+        // Orientation is orthogonal, so its transpose is its inverse.
+        let s = orientation.transpose * (picture - 0.5) + 0.5
+        return SIMD2(crop.minX + s.x * crop.width, crop.minY + s.y * crop.height)
+    }
+
+    /// Texels of `texture` that span the picture's width.
+    func texelsAcross(_ texture: any MTLTexture) -> Double {
+        swapsAxes ? Double(texture.height) * crop.height : Double(texture.width) * crop.width
+    }
 }
 
 /// What the inspector draws. `left` shows left of the wipe and `right` to its
@@ -78,7 +108,9 @@ public final class HDRInspectorRenderer: @unchecked Sendable {
         var display: SIMD4<Float>  // reference white, headroom, wipe, difference
         var view: SIMD4<Float>     // fit x, fit y, zoom, difference gain
         var pan: SIMD4<Float>      // pan x, pan y, left is proxy, right is proxy
-        var target: SIMD4<Float>   // width, height, nearest, unused
+        var target: SIMD4<Float>   // width, height, left nearest, right nearest
+        var crop: SIMD4<Float>     // x, y, width, height (normalized)
+        var axes: SIMD4<Float>     // transpose of orientation, column-major
     }
 
     public init(device: (any MTLDevice)? = MTLCreateSystemDefaultDevice()) throws {
@@ -99,12 +131,14 @@ public final class HDRInspectorRenderer: @unchecked Sendable {
         guard let texture = frame.textures[.original] ?? frame.textures.values.first, width > 0, height > 0 else {
             return SIMD2(1, 1)
         }
-        let imageAspect = Double(texture.width) * frame.pixelAspectRatio / Double(texture.height)
+        let sourceAspect = Double(texture.width) * frame.crop.width * frame.pixelAspectRatio
+            / (Double(texture.height) * frame.crop.height)
+        let imageAspect = frame.swapsAxes ? 1 / sourceAspect : sourceAspect
         let targetAspect = Double(width) / Double(height)
         return imageAspect > targetAspect ? SIMD2(1, targetAspect / imageAspect) : SIMD2(imageAspect / targetAspect, 1)
     }
 
-    /// Maps a normalized target point (0–1, y down) to a normalized image point.
+    /// Maps a normalized target point (0–1, y down) to a normalized point of the displayed picture.
     public static func imagePoint(_ point: SIMD2<Double>, state: HDRInspectorState, fit: SIMD2<Double>) -> SIMD2<Double> {
         (point - 0.5) / fit / state.zoom + 0.5 + state.pan
     }
@@ -128,15 +162,18 @@ public final class HDRInspectorRenderer: @unchecked Sendable {
             throw ProbeError.unavailable("Inspector encoder allocation failed")
         }
         let fit = Self.fit(frame: frame, width: target.width, height: target.height)
-        // Nearest once one texel of the larger shown stage covers at least one target pixel.
-        let texels = Double(max(left.width, right.width))
-        let nearest = fit.x * Double(target.width) * state.zoom >= texels
+        // Each side samples nearest once one of its own texels covers at least one target pixel.
+        let across = fit.x * Double(target.width) * state.zoom
+        let nearestLeft = across >= frame.texelsAcross(left), nearestRight = across >= frame.texelsAcross(right)
+        let inverse = frame.orientation.transpose
         var parameters = Parameters(
             display: SIMD4(frame.referenceWhiteNits, Float(headroom), Float(state.wipe), state.difference ? 1 : 0),
             view: SIMD4(Float(fit.x), Float(fit.y), Float(state.zoom), Float(state.differenceGain)),
             pan: SIMD4(Float(state.pan.x), Float(state.pan.y),
                        state.left.isDisplayReferredSRGB ? 1 : 0, state.right.isDisplayReferredSRGB ? 1 : 0),
-            target: SIMD4(Float(target.width), Float(target.height), nearest ? 1 : 0, 0))
+            target: SIMD4(Float(target.width), Float(target.height), nearestLeft ? 1 : 0, nearestRight ? 1 : 0),
+            crop: SIMD4(Float(frame.crop.minX), Float(frame.crop.minY), Float(frame.crop.width), Float(frame.crop.height)),
+            axes: SIMD4(Float(inverse[0][0]), Float(inverse[0][1]), Float(inverse[1][0]), Float(inverse[1][1])))
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&parameters, length: MemoryLayout<Parameters>.stride, index: 0)
         encoder.setFragmentTexture(left, index: 0)
@@ -155,7 +192,7 @@ public final class HDRInspectorRenderer: @unchecked Sendable {
     #include <metal_stdlib>
     using namespace metal;
     struct Vertex { float4 position [[position]]; float2 uv; };
-    struct Parameters { float4 display; float4 view; float4 pan; float4 target; };
+    struct Parameters { float4 display; float4 view; float4 pan; float4 target; float4 crop; float4 axes; };
     vertex Vertex inspector_vertex(uint id [[vertex_id]]) {
         float2 uv = float2(id & 1, id >> 1);
         Vertex v; v.position = float4(uv.x * 2 - 1, 1 - uv.y * 2, 0, 1); v.uv = uv; return v;
@@ -188,21 +225,23 @@ public final class HDRInspectorRenderer: @unchecked Sendable {
     }
     fragment half4 inspector_fragment(Vertex v [[stage_in]], texture2d<half> left [[texture(0)]],
                                       texture2d<half> right [[texture(1)]], constant Parameters &p [[buffer(0)]]) {
-        float2 uv = (v.uv - 0.5f) / p.view.xy / p.view.z + 0.5f + p.pan.xy;
+        float2 picture = (v.uv - 0.5f) / p.view.xy / p.view.z + 0.5f + p.pan.xy;
+        float2x2 inverse = float2x2(p.axes.xy, p.axes.zw);
+        float2 uv = p.crop.xy + (inverse * (picture - 0.5f) + 0.5f) * p.crop.zw;
         float pixel = 1.0f / p.target.x;
         bool onDivider = p.display.w < 0.5f && abs(v.uv.x - p.display.z) < pixel;
-        if (any(uv < 0.0f) || any(uv > 1.0f)) return onDivider ? half4(1, 1, 1, 1) : half4(0, 0, 0, 1);
-        bool nearest = p.target.z > 0.5f;
+        if (any(picture < 0.0f) || any(picture > 1.0f)) return onDivider ? half4(1, 1, 1, 1) : half4(0, 0, 0, 1);
+        bool nearestLeft = p.target.z > 0.5f, nearestRight = p.target.w > 0.5f;
         float white = p.display.x;
         if (p.display.w > 0.5f) {
-            float3 a = stage_value(left, uv, p.pan.z > 0.5f, nearest, white);
-            float3 b = stage_value(right, uv, p.pan.w > 0.5f, nearest, white);
+            float3 a = stage_value(left, uv, p.pan.z > 0.5f, nearestLeft, white);
+            float3 b = stage_value(right, uv, p.pan.w > 0.5f, nearestRight, white);
             return half4(half3(heat(abs(luminance(b) - luminance(a)) * p.view.w)), 1.0h);
         }
         if (onDivider) return half4(1, 1, 1, 1);
         bool isRight = v.uv.x >= p.display.z;
-        float3 c = isRight ? stage_value(right, uv, p.pan.w > 0.5f, nearest, white)
-                           : stage_value(left, uv, p.pan.z > 0.5f, nearest, white);
+        float3 c = isRight ? stage_value(right, uv, p.pan.w > 0.5f, nearestRight, white)
+                           : stage_value(left, uv, p.pan.z > 0.5f, nearestLeft, white);
         return half4(half3(display_map(c, p.display.y)), 1.0h);
     }
     """
@@ -219,6 +258,8 @@ public final class HDRInspectorMetalView: NSView {
     private let overlay = NSTextField(labelWithString: "")
     private let slots = DispatchSemaphore(value: 3)
     private var cursor: SIMD2<Double>?
+    /// A redraw asked for while all drawables were in flight; replayed when one completes.
+    private var redrawPending = false
     private var dragging: (wipe: Bool, start: NSPoint, pan: SIMD2<Double>)?
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
@@ -280,12 +321,17 @@ public final class HDRInspectorMetalView: NSView {
 
     public func redraw() {
         updateOverlay()
-        guard let frame = inspected, slots.wait(timeout: .now()) == .success else { return }
+        guard let frame = inspected else { return }
+        guard slots.wait(timeout: .now()) == .success else { redrawPending = true; return }
+        redrawPending = false
         guard let drawable = metalLayer.nextDrawable() else { slots.signal(); return }
         let slots = slots
         do {
             try renderer.render(frame, state: state, to: drawable.texture, headroom: headroom,
-                                drawable: drawable) { _ in slots.signal() }
+                                drawable: drawable) { [weak self] _ in
+                slots.signal()
+                Task { @MainActor in if self?.redrawPending == true { self?.redraw() } }
+            }
         } catch { slots.signal() }
     }
 
@@ -374,7 +420,7 @@ public final class HDRInspectorMetalView: NSView {
             if (0...1).contains(point.x), (0...1).contains(point.y) {
                 let side = cursor.x >= state.wipe ? state.right : state.left
                 for stage in Set([HDRInspectorStage.original, side]).sorted(by: { $0.rawValue < $1.rawValue }) {
-                    if let rgb = probe(stage, point) {
+                    if let rgb = probe(stage, frame.textureCoordinate(point)) {
                         lines.append(String(format: "%@ at (%.3f, %.3f): R %.1f G %.1f B %.1f%@", stage.title, point.x, point.y,
                                             rgb.x, rgb.y, rgb.z, stage.isDisplayReferredSRGB ? " (sRGB 0–1)" : " nits"))
                     }
