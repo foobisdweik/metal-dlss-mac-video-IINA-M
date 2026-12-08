@@ -58,3 +58,14 @@ for buffer in record["buffers"]:
 `HDRSurfaceTests` exercises completed Metal rendering, 10,000-nit original retention, negative P3 components for saturated BT.2020, dark values, highlight mapping, rational capture metadata, crop and rotation. The run report records actual device/OS, source/presentation sizes, completed frame counts, GPU time, captures and display configuration.
 
 These checks establish buffer interpretation and submitted native rendering. Physical display accuracy requires inspecting the PQ/HLG clips on an HDR/EDR display under a recorded brightness/preset configuration, ideally with a colourimeter. A successful offscreen run, drawable completion, or 8-bit screenshot alone does not establish physical luminance, gamut accuracy or temporal visual quality.
+
+## Processing and the F7 inspector
+
+`HDRHarness` runs the neural pipeline when given `--model PATH` (a `.dlssmodel` package), `--vsr PATH` (RTX VSR `vsr.safetensors`), or both. `--strength` (0–1) and `--processing WIDTHxHEIGHT` set the enhancement. With `--vsr`, every frame is upscaled 2× after enhancement and the window presents the larger frame.
+
+```sh
+.build/debug/HDRHarness clip.mp4 --vsr models/vsr.safetensors
+.build/debug/HDRHarness clip.mp4 --model models/neural-rendering/NeuralRendering.dlssmodel --vsr models/vsr.safetensors
+```
+
+F7 (fn+F7 on keyboards that send media keys), **View › Inspector** or the **Inspector** button swaps the video for the stage inspector in the same window. It shows two stages either side of a draggable wipe, or their luminance difference as a heat map. Stages are Original, Enhanced, VSR 2×, Identity (proxy round trip without the model) and Proxy (the sRGB image the models see). Keys: 1–5 right stage, ⌥1–5 left stage, D difference, [ and ] difference gain, 0 reset; scroll zooms around the cursor and drag pans. Above one texel per pixel it samples nearest-neighbour. The overlay lists stage times, sizes and the nits under the cursor. While it is open, every frame also packs each stage, so playback is slower than with the inspector closed.
