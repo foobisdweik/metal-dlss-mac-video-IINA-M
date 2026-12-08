@@ -121,6 +121,20 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
         }
     }
 
+    @objc private func openVideo() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.movie, .video]
+        panel.allowsMultipleSelection = false
+        panel.beginSheetModal(for: window) { [weak self] result in
+            if result == .OK, let url = panel.url { self?.load(url) }
+        }
+    }
+
+    private func load(_ url: URL) {
+        window.title = "\(url.lastPathComponent) · \(options.processes ? "Processed" : "Original") HDR / EDR harness"
+        player.load(url)
+    }
+
     @objc private func displayChanged() { video.updateDisplay(); inspector.updateDisplay() }
 
     private func setStatus(_ message: String) {
