@@ -1,3 +1,4 @@
+import CoreMedia
 import CoreVideo
 import DLSSMedia
 import DLSSMLX
@@ -21,6 +22,11 @@ struct HDRHarnessOptions: Sendable {
     var strength: Float = 1
     var processingSize: (width: Int, height: Int)?
     var processes: Bool { modelURL != nil || superResolutionURL != nil }
+    /// Source time to inspect. Decoding starts slightly earlier so neural
+    /// enhancement has temporal history, and playback pauses once it is reached.
+    var startSeconds: Double?
+    /// Open the inspector at launch, as HDR Player's F7 does.
+    var openInspector = false
 
     init(arguments: [String]) throws {
         var i = 0
@@ -52,6 +58,10 @@ struct HDRHarnessOptions: Sendable {
                 let parts = try value().split(separator: "x").compactMap { Int($0) }
                 guard parts.count == 2, parts.allSatisfy({ (1...16384).contains($0) }) else { throw MLXMediaError("--processing must be WIDTHxHEIGHT") }
                 processingSize = (parts[0], parts[1])
+            case "--start":
+                guard let seconds = Double(try value()), seconds.isFinite, seconds >= 0 else { throw MLXMediaError("--start must be seconds ≥ 0") }
+                startSeconds = seconds
+            case "--inspector": openInspector = true
             case "--headless": headless = true
             case "--exit-after-playback": exitAfterPlayback = true
             default:
@@ -144,13 +154,14 @@ final class NativeHDRPlayback {
 
     private func run(url: URL, generation: UInt64) async throws -> HDRHarnessReport {
         onStatus?("Importing HDR original…")
+        let lead = options.modelURL == nil ? 0 : 0.2
+        let timeRange = options.startSeconds.map {
+            CMTimeRange(start: CMTime(seconds: max(0, $0 - lead), preferredTimescale: 90_000), duration: .positiveInfinity)
+        }
         let reader = try await NativeHDRVideoReader(url: url, sourceID: url.standardizedFileURL.path,
-                                                    generation: generation)
-        let processor: NativeHDRProcessor? = try options.processes ? NativeHDRProcessor(configuration: .init(
-            modelURL: options.modelURL, processingWidth: options.processingSize?.width,
-            processingHeight: options.processingSize?.height,
-            strength: options.modelURL == nil ? 0 : options.strength,
-            superResolutionWeights: options.superResolutionURL)) : nil
+                                                    generation: generation, timeRange: timeRange)
+        var processor: NativeHDRProcessor?
+        var pausedAtStart = options.startSeconds == nil
         var decoded = 0, completed = 0, gpuSeconds: Double = 0
         var firstPTS: Double?, lastPTS: Double?, epoch: Double?
         var sourceDimensions = [Int](), presentationDimensions = [Int](), captures = [String]()
@@ -158,6 +169,14 @@ final class NativeHDRPlayback {
         while let imported = try await reader.next() {
             try Task.checkCancellation()
             let metadata = imported.metadata
+            if options.processes, processor == nil {
+                processor = try NativeHDRProcessor(configuration: .init(
+                    modelURL: options.modelURL,
+                    processingWidth: (options.processingSize ?? Self.processingSize(imported.original)).width,
+                    processingHeight: (options.processingSize ?? Self.processingSize(imported.original)).height,
+                    strength: options.modelURL == nil ? 0 : options.strength,
+                    superResolutionWeights: options.superResolutionURL))
+            }
             let processed = try await processor?.process(imported)
             let presented = processed?.output ?? imported.original
             let packed = try await pack(presented)
@@ -168,6 +187,10 @@ final class NativeHDRPlayback {
                 if onInspectorFrame != nil, !inspectorPacking {
                     onInspectorFrame?(try await inspectorFrame(processed, packedOutput: packed))
                 }
+            }
+            if !pausedAtStart, let start = options.startSeconds, metadata.time.seconds + metadata.duration.seconds / 2 >= start {
+                pausedAtStart = true
+                pause()
             }
             sourceDimensions = [imported.original.width, imported.original.height]
             decoded += 1
@@ -242,6 +265,15 @@ final class NativeHDRPlayback {
             throw MLXMediaError("Cannot bind packed HDR texture: \(status)")
         }
         return (view, texture)
+    }
+
+    /// Neural processing size when none is given: the source, scaled down to the
+    /// 512×288 pixel budget the shared engine admits, keeping its aspect ratio.
+    private static func processingSize(_ source: MLXVideoFrame) -> (width: Int, height: Int) {
+        let budget = 512.0 * 288.0, pixels = Double(source.width * source.height)
+        guard pixels > budget else { return (source.width, source.height) }
+        let scale = (budget / pixels).squareRoot()
+        return (max(1, Int(Double(source.width) * scale)), max(1, Int(Double(source.height) * scale)))
     }
 
     private func pack(_ image: MLXVideoFrame) async throws -> MLXPixelBuffer {

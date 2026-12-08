@@ -98,6 +98,7 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
             return nil
         }
         if let url = options.mediaURL { load(url) }
+        if options.openInspector { toggleInspector() }
     }
 
     /// Swaps the video surface for the stage inspector in the same window.

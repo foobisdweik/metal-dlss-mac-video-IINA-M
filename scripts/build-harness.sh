@@ -26,6 +26,12 @@ codesign --force --sign - "$app/Contents/MacOS/mlx.metallib"
 # MLX resolves kernels beside the Mach-O that contains its runtime. The
 # diagnostic executable and mpv's shared engine therefore need both locations.
 cp "$app/Contents/MacOS/mlx.metallib" "$app/Contents/Frameworks/mlx.metallib"
+# F7's pipeline inspector upscales with RTX VSR when its weights are present.
+vsr_weights="${MLXDLSS_VSR_WEIGHTS:-$PROJECT_ROOT/models/vsr.safetensors}"
+if [[ "${BUNDLE_NEURAL_MODEL:-1}" == 1 && -f "$vsr_weights" ]]; then
+  mkdir -p "$app/Contents/Resources/Models"
+  cp "$vsr_weights" "$app/Contents/Resources/Models/vsr.safetensors"
+fi
 codesign --force --sign - "$app/Contents/MacOS/HDRHarness"
 codesign --force --sign - "$app"
 codesign --verify --deep --strict "$app"
