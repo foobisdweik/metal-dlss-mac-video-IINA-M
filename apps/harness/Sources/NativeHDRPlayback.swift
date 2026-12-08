@@ -165,7 +165,7 @@ final class NativeHDRPlayback {
             if let processed, onInspectorFrame != nil {
                 onInspectorFrame?(try await inspectorFrame(processed, packedOutput: packed, pack: pack))
             }
-            sourceDimensions = [frame.texture.width, frame.texture.height]
+            sourceDimensions = [imported.original.width, imported.original.height]
             decoded += 1
             let pts = metadata.time.seconds
             if firstPTS == nil { firstPTS = pts }
