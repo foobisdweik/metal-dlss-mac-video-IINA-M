@@ -7,6 +7,9 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
     private var window: NSWindow!
     private var player: NativeHDRPlayback!
     private var video: HDRMetalView!
+    private var inspector: HDRInspectorMetalView!
+    private var stack: NSStackView!
+    private var keyMonitor: Any?
     private var controls: WKWebView!
     private let options: HDRHarnessOptions
     private var status = "Open a video · native HDR surface · video-only development harness"
@@ -17,6 +20,7 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
         do {
             video = try HDRMetalView()
             video.captureDirectory = options.captureDirectory
+            inspector = try HDRInspectorMetalView()
             player = try NativeHDRPlayback(surface: video, options: options)
         } catch { finish(.failure(error)); return }
         player.onStatus = { [weak self] status in self?.setStatus(status) }
@@ -33,6 +37,14 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
         openItem.target = self
         fileItem.submenu = fileMenu
         menu.addItem(fileItem)
+        let viewItem = NSMenuItem()
+        let viewMenu = NSMenu(title: "View")
+        let inspectorItem = viewMenu.addItem(withTitle: "Inspector", action: #selector(toggleInspector),
+                                             keyEquivalent: String(UnicodeScalar(NSF7FunctionKey)!))
+        inspectorItem.keyEquivalentModifierMask = []
+        inspectorItem.target = self
+        viewItem.submenu = viewMenu
+        menu.addItem(viewItem)
         NSApp.mainMenu = menu
 
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1060, height: 720),
@@ -44,7 +56,22 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
         configuration.userContentController.add(self, name: "player")
         controls = WKWebView(frame: .zero, configuration: configuration)
         controls.navigationDelegate = self
-        let stack = NSStackView(views: [video, controls])
+        // The video view stays in the window while the inspector is shown, so its
+        // presentation, captures and report keep reading the real screen's EDR state.
+        // NSStackView detaches hidden views, so both live in a plain container.
+        let surfaces = NSView()
+        for view in [video!, inspector!] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            surfaces.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: surfaces.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: surfaces.trailingAnchor),
+                view.topAnchor.constraint(equalTo: surfaces.topAnchor),
+                view.bottomAnchor.constraint(equalTo: surfaces.bottomAnchor),
+            ])
+        }
+        inspector.isHidden = true
+        stack = NSStackView(views: [surfaces, controls])
         stack.orientation = .vertical
         stack.spacing = 0
         stack.alignment = .width
@@ -63,7 +90,36 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
         }
         NotificationCenter.default.addObserver(self, selector: #selector(displayChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        // F7 is a media key unless the keyboard sends standard function keys;
+        // this monitor catches it whichever view has focus.
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 98 else { return event }  // kVK_F7
+            self?.toggleInspector()
+            return nil
+        }
         if let url = options.mediaURL { load(url) }
+        if options.openInspector { toggleInspector() }
+    }
+
+    /// Swaps the video surface for the stage inspector in the same window.
+    @objc private func toggleInspector() {
+        if !inspector.isHidden {
+            player.onInspectorFrame = nil
+            inspector.isHidden = true
+            video.isHidden = false
+            window.makeFirstResponder(nil)
+            video.updateDisplay()
+        } else {
+            guard options.processes else {
+                setStatus("Inspector needs --model and/or --vsr; this run shows the original only")
+                return
+            }
+            video.isHidden = true
+            inspector.isHidden = false
+            player.onInspectorFrame = { [weak self] frame in self?.inspector.show(frame) }
+            window.makeFirstResponder(inspector)
+            inspector.updateDisplay()
+        }
     }
 
     @objc private func openVideo() {
@@ -76,11 +132,11 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
     }
 
     private func load(_ url: URL) {
-        window.title = "\(url.lastPathComponent) · Original HDR / EDR harness"
+        window.title = "\(url.lastPathComponent) · \(options.processes ? "Processed" : "Original") HDR / EDR harness"
         player.load(url)
     }
 
-    @objc private func displayChanged() { video.updateDisplay() }
+    @objc private func displayChanged() { video.updateDisplay(); inspector.updateDisplay() }
 
     private func setStatus(_ message: String) {
         status = message
@@ -109,6 +165,7 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHand
         case "open": openVideo()
         case "play": player.play()
         case "pause": player.pause()
+        case "inspector": toggleInspector()
         default: break
         }
     }

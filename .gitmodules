@@ -1,6 +1,6 @@
 [submodule "vendor/MLX-DLSS"]
 	path = vendor/MLX-DLSS
-	url = https://github.com/ScriptType/MLX-DLSS.git
+	url = https://github.com/foobisdweik/MLX-DLSS.git
 [submodule "vendor/mpv"]
 	path = vendor/mpv
 	url = https://github.com/ScriptType/mpv.git

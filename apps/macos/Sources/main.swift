@@ -33,6 +33,7 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
     private var terminating = false
     private var terminated = false
     private var latestState: [String: Any] = [:]
+    private var pipelineInspector: Process?
     private var pendingOpenURL: URL?
     private var smoke: PlayerSmokeCheck?
     private var lifecycle: PlayerLifecycleDiagnostics?
@@ -157,6 +158,9 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         let fullscreen = view.addItem(withTitle: "Toggle Full Screen", action: #selector(toggleFullscreen), keyEquivalent: "f")
         fullscreen.target = self; fullscreen.keyEquivalentModifierMask = [.command, .control]
         view.addItem(withTitle: "Float Video", action: #selector(toggleFloatingVideo), keyEquivalent: "").target = self
+        let inspector = view.addItem(withTitle: "Pipeline Inspector", action: #selector(togglePipelineInspector),
+                                     keyEquivalent: String(UnicodeScalar(NSF7FunctionKey)!))
+        inspector.keyEquivalentModifierMask = []; inspector.target = self
         NSApp.mainMenu = menu
     }
     @objc private func openVideo() {
@@ -174,6 +178,39 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         controls.evaluateJavaScript("document.getElementById('settings').showModal()")
     }
     @objc private func togglePlay() { player.command("togglePause", value: nil) }
+
+    /// F7: opens the bundled HDRHarness on the current file and time, paused, with
+    /// its stage inspector showing. A separate process keeps the inspector's MLX
+    /// runtime apart from the one mpv's frame engine loads. F7 again closes it.
+    @objc private func togglePipelineInspector() {
+        if let running = pipelineInspector, running.isRunning { running.terminate(); pipelineInspector = nil; return }
+        guard let source = latestState["source"] as? String, !source.isEmpty,
+              let harness = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("HDRHarness"),
+              FileManager.default.isExecutableFile(atPath: harness.path) else { NSSound.beep(); return }
+        func firstExisting(_ environment: String, _ bundled: String, _ project: String) -> String? {
+            [ProcessInfo.processInfo.environment[environment],
+             Bundle.main.resourceURL?.appendingPathComponent(bundled).path,
+             MPVLibrary.projectRoot()?.appendingPathComponent(project).path]
+                .compactMap { $0 }.first { FileManager.default.fileExists(atPath: $0) }
+        }
+        var arguments = [source, "--start", String(latestState["position"] as? Double ?? 0), "--inspector"]
+        if let vsr = firstExisting("MLXDLSS_VSR_WEIGHTS", "Models/vsr.safetensors", "models/vsr.safetensors") {
+            arguments += ["--vsr", vsr]
+        }
+        if let model = firstExisting("MLXDLSS_NEURAL_RENDERING_PACKAGE", "Models/NeuralRendering.dlssmodel",
+                                     "models/neural-rendering/NeuralRendering.dlssmodel") {
+            arguments += ["--model", model]
+        }
+        guard arguments.contains("--vsr") || arguments.contains("--model") else { NSSound.beep(); return }
+        if latestState["paused"] as? Bool == false { togglePlay() }
+        let process = Process()
+        process.executableURL = harness
+        process.arguments = arguments
+        process.terminationHandler = { [weak self] _ in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.pipelineInspector = nil } }
+        }
+        do { try process.run(); pipelineInspector = process } catch { NSSound.beep() }
+    }
     @objc private func nextFrame() { player.command("frameStep", value: 1) }
     @objc private func previousFrame() { player.command("frameStep", value: -1) }
     @objc private func toggleMute() { player.command("mute", value: !(latestState["muted"] as? Bool ?? false)) }
@@ -216,6 +253,7 @@ final class PlayerDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, N
         if event.keyCode == 53, case .floating = floatingVideo.placement { floatingVideo.perform(.returnToMain); return nil }
         if event.window?.firstResponder is NSControl { return event }
         switch event.keyCode {
+        case 98: togglePipelineInspector()  // F7
         case 49: togglePlay()
         case 123, 124:
             let delta: Double = event.modifierFlags.contains(.shift) ? 60 : 5

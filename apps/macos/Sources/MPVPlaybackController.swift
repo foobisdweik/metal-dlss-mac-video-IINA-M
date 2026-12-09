@@ -9,7 +9,7 @@ private struct MPVFailure: Error, LocalizedError {
 
 /// Runtime loading keeps the app shell independent of the provisional core and
 /// loads exactly one shared FrameEngine/MLX instance through the patched libmpv.
-private final class MPVLibrary: @unchecked Sendable {
+final class MPVLibrary: @unchecked Sendable {
     typealias Create = @convention(c) () -> OpaquePointer?
     typealias Initialize = @convention(c) (OpaquePointer?) -> Int32
     typealias SetString = @convention(c) (OpaquePointer?, UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> Int32

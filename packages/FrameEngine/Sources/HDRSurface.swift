@@ -21,19 +21,24 @@ public struct HDRSurfaceFrame: @unchecked Sendable {
     public let sourceColor: [String: String]
     public let readinessEvent: (any MTLSharedEvent)?
     public let readinessValue: UInt64
+    /// "original" for the retained bypass image; anything else names a processed
+    /// image, so captures never label processed pixels as the original.
+    public let contentKind: String
 
     public init(texture: any MTLTexture, owner: AnyObject, time: CMTime, duration: CMTime,
                 sourceID: String, frameIndex: Int, generation: UInt64,
                 crop: CGRect? = nil, transform: CGAffineTransform = .identity,
                 pixelAspectRatio: Double = 1, referenceWhiteNits: Float = 203,
                 sourceColor: [String: String] = [:],
-                readinessEvent: (any MTLSharedEvent)? = nil, readinessValue: UInt64 = 0) {
+                readinessEvent: (any MTLSharedEvent)? = nil, readinessValue: UInt64 = 0,
+                contentKind: String = "original") {
         self.texture = texture; self.owner = owner; self.time = time; self.duration = duration
         self.sourceID = sourceID; self.frameIndex = frameIndex; self.generation = generation
         self.crop = crop ?? CGRect(x: 0, y: 0, width: texture.width, height: texture.height)
         self.transform = transform; self.pixelAspectRatio = pixelAspectRatio
         self.referenceWhiteNits = referenceWhiteNits; self.sourceColor = sourceColor
         self.readinessEvent = readinessEvent; self.readinessValue = readinessValue
+        self.contentKind = contentKind
     }
 }
 
@@ -231,7 +236,7 @@ private final class HDRSurfaceCapture: @unchecked Sendable {
         let stem = "g\(frame.generation)-f\(frame.frameIndex)-pts\(frame.time.value)_\(frame.time.timescale)"
         var records = [[String: Any]]()
         for (name, buffer, stride, w, h, units, primaries) in [
-            ("original", source, sourceStride, frame.texture.width, frame.texture.height, "cd/m2", "BT.2020"),
+            (frame.contentKind, source, sourceStride, frame.texture.width, frame.texture.height, "cd/m2", "BT.2020"),
             ("display", mapped, mappedStride, width, height, "relative to display SDR white", "Display P3")
         ] {
             var data = Data(capacity: w * h * 8)
@@ -250,7 +255,7 @@ private final class HDRSurfaceCapture: @unchecked Sendable {
                         if value.isFinite { minRGB[channel] = min(minRGB[channel], value); maxRGB[channel] = max(maxRGB[channel], value) }
                         else { nonFinite += 1 }
                     }
-                    if rgb.max()! > (name == "original" ? frame.referenceWhiteNits : 1) { aboveWhite += 1 }
+                    if rgb.max()! > (name == "display" ? 1 : frame.referenceWhiteNits) { aboveWhite += 1 }
                     if [0, w / 4, w / 2, 3 * w / 4, w - 1].contains(x), [h / 4, 3 * h / 4].contains(y) {
                         samplePixels.append(["x": x, "y": y, "rgb": rgb.map { $0.isFinite ? Double($0) : 0 }])
                     }
@@ -275,7 +280,10 @@ private final class HDRSurfaceCapture: @unchecked Sendable {
             "transform": [frame.transform.a, frame.transform.b, frame.transform.c, frame.transform.d, frame.transform.tx, frame.transform.ty],
             "pixelAspectRatio": frame.pixelAspectRatio,
             "display": try JSONSerialization.jsonObject(with: displayData), "buffers": records,
-            "boundary": "retained original -> unclipped RGBA16F nits -> display mapping; original bypass never enters neural proxy",
+            "contentKind": frame.contentKind,
+            "boundary": frame.contentKind == "original"
+                ? "retained original -> unclipped RGBA16F nits -> display mapping; original bypass never enters neural proxy"
+                : "\(frame.contentKind) output -> unclipped RGBA16F nits -> display mapping; not the retained original",
             "evidence": "completed GPU buffer capture; does not establish physical display accuracy"]
         let output = directory.appendingPathComponent("\(stem).json")
         try JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]).write(to: output, options: .atomic)

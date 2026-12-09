@@ -1,3 +1,4 @@
+import CoreMedia
 import CoreVideo
 import DLSSMedia
 import DLSSMLX
@@ -14,6 +15,18 @@ struct HDRHarnessOptions: Sendable {
     var exitAfterPlayback = false
     var captureEvery = 30
     var headroom: Double = 4
+    /// Neural rendering package (`.dlssmodel`). Enhancement runs only when set.
+    var modelURL: URL?
+    /// RTX VSR weights (`vsr.safetensors`). Every frame is upscaled 2× when set.
+    var superResolutionURL: URL?
+    var strength: Float = 1
+    var processingSize: (width: Int, height: Int)?
+    var processes: Bool { modelURL != nil || superResolutionURL != nil }
+    /// Source time to inspect. Decoding starts slightly earlier so neural
+    /// enhancement has temporal history, and playback pauses once it is reached.
+    var startSeconds: Double?
+    /// Open the inspector at launch, as HDR Player's F7 does.
+    var openInspector = false
 
     init(arguments: [String]) throws {
         var i = 0
@@ -36,6 +49,19 @@ struct HDRHarnessOptions: Sendable {
             case "--headroom":
                 guard let level = Double(try value()), level.isFinite, level >= 1 else { throw MLXMediaError("--headroom must be at least 1") }
                 headroom = level
+            case "--model": modelURL = URL(fileURLWithPath: try value(), isDirectory: true)
+            case "--vsr": superResolutionURL = URL(fileURLWithPath: try value())
+            case "--strength":
+                guard let level = Float(try value()), level.isFinite, (0...1).contains(level) else { throw MLXMediaError("--strength must be 0–1") }
+                strength = level
+            case "--processing":
+                let parts = try value().split(separator: "x").compactMap { Int($0) }
+                guard parts.count == 2, parts.allSatisfy({ (1...16384).contains($0) }) else { throw MLXMediaError("--processing must be WIDTHxHEIGHT") }
+                processingSize = (parts[0], parts[1])
+            case "--start":
+                guard let seconds = Double(try value()), seconds.isFinite, seconds >= 0 else { throw MLXMediaError("--start must be seconds ≥ 0") }
+                startSeconds = seconds
+            case "--inspector": openInspector = true
             case "--headless": headless = true
             case "--exit-after-playback": exitAfterPlayback = true
             default:
@@ -76,6 +102,16 @@ final class NativeHDRPlayback {
     private var paused = false
     var onStatus: ((String) -> Void)?
     var onFinish: ((Result<HDRHarnessReport, any Error>) -> Void)?
+    /// Set while the inspector is visible. Each processed frame then also packs
+    /// every stage image, which costs extra GPU work and memory per frame.
+    var onInspectorFrame: ((HDRInspectorFrame) -> Void)? {
+        didSet { if onInspectorFrame != nil { refreshInspector() } }
+    }
+    /// The last processed frame and its presented buffer, kept so the inspector
+    /// can open on the current picture while paused or after playback ends.
+    private var latest: (result: NativeHDRProcessedFrame, packed: MLXPixelBuffer)?
+    private var inspectorPacking = false
+    private var writers: [String: MLXPixelBufferWriter] = [:]
     private let surface: HDRMetalView
     private let options: HDRHarnessOptions
     private var textureCache: CVMetalTextureCache
@@ -89,7 +125,7 @@ final class NativeHDRPlayback {
     }
 
     func load(_ url: URL) {
-        task?.cancel(); generation &+= 1; paused = false; surface.clear()
+        task?.cancel(); generation &+= 1; paused = false; surface.clear(); latest = nil
         let currentGeneration = generation
         task = Task { [weak self] in
             guard let self else { return }
@@ -104,14 +140,28 @@ final class NativeHDRPlayback {
         }
     }
 
-    func play() { paused = false; onStatus?("Playing · original HDR · video harness") }
-    func pause() { paused = true; onStatus?("Paused · original HDR") }
+    private var modeTitle: String {
+        switch (options.modelURL != nil, options.superResolutionURL != nil) {
+        case (true, true): "enhanced + VSR 2×"
+        case (true, false): "enhanced"
+        case (false, true): "VSR 2×"
+        case (false, false): "original HDR"
+        }
+    }
+
+    func play() { paused = false; onStatus?("Playing · \(modeTitle) · video harness") }
+    func pause() { paused = true; onStatus?("Paused · \(modeTitle)") }
 
     private func run(url: URL, generation: UInt64) async throws -> HDRHarnessReport {
         onStatus?("Importing HDR original…")
+        let lead = options.modelURL == nil ? 0 : 0.2
+        let timeRange = options.startSeconds.map {
+            CMTimeRange(start: CMTime(seconds: max(0, $0 - lead), preferredTimescale: 90_000), duration: .positiveInfinity)
+        }
         let reader = try await NativeHDRVideoReader(url: url, sourceID: url.standardizedFileURL.path,
-                                                    generation: generation)
-        var writer: MLXPixelBufferWriter?
+                                                    generation: generation, timeRange: timeRange)
+        var processor: NativeHDRProcessor?
+        var pausedAtStart = options.startSeconds == nil
         var decoded = 0, completed = 0, gpuSeconds: Double = 0
         var firstPTS: Double?, lastPTS: Double?, epoch: Double?
         var sourceDimensions = [Int](), presentationDimensions = [Int](), captures = [String]()
@@ -119,12 +169,30 @@ final class NativeHDRPlayback {
         while let imported = try await reader.next() {
             try Task.checkCancellation()
             let metadata = imported.metadata
-            let original = imported.original
-            if writer == nil { writer = try MLXPixelBufferWriter(width: original.width, height: original.height, halfOutput: true) }
-            let packed = try await writer!.write(original)
+            if options.processes, processor == nil {
+                processor = try NativeHDRProcessor(configuration: .init(
+                    modelURL: options.modelURL,
+                    processingWidth: (options.processingSize ?? Self.processingSize(imported.original)).width,
+                    processingHeight: (options.processingSize ?? Self.processingSize(imported.original)).height,
+                    strength: options.modelURL == nil ? 0 : options.strength,
+                    superResolutionWeights: options.superResolutionURL))
+            }
+            let processed = try await processor?.process(imported)
+            let presented = processed?.output ?? imported.original
+            let packed = try await pack(presented)
             try Task.checkCancellation()
             let frame = try surfaceFrame(imported, packed: packed)
-            sourceDimensions = [frame.texture.width, frame.texture.height]
+            if let processed {
+                latest = (processed, packed)
+                if onInspectorFrame != nil, !inspectorPacking {
+                    onInspectorFrame?(try await inspectorFrame(processed, packedOutput: packed))
+                }
+            }
+            if !pausedAtStart, let start = options.startSeconds, metadata.time.seconds + metadata.duration.seconds / 2 >= start {
+                pausedAtStart = true
+                pause()
+            }
+            sourceDimensions = [imported.original.width, imported.original.height]
             decoded += 1
             let pts = metadata.time.seconds
             if firstPTS == nil { firstPTS = pts }
@@ -166,11 +234,13 @@ final class NativeHDRPlayback {
             }
             completed += 1; gpuSeconds += result.gpuSeconds; lastPTS = pts
             if let captureURL = result.captureURL { captures.append(captureURL.path) }
-            onStatus?(String(format: "Original HDR · %.3f s · frame %d · %.1f× EDR · video harness", pts, completed,
-                             options.headless ? options.headroom : surface.displayConfiguration.currentHeadroom))
+            let size = "\(presented.width)×\(presented.height)"
+            let processing = processed.map { String(format: " · %.0f ms", Self.stageSeconds($0).reduce(0) { $0 + $1.1 } * 1000) } ?? ""
+            onStatus?(String(format: "%@ %@ · %.3f s · frame %d%@ · %.1f× EDR · video harness", modeTitle, size, pts, completed,
+                             processing, options.headless ? options.headroom : surface.displayConfiguration.currentHeadroom))
             if let limit = options.frameLimit, completed >= limit { await reader.cancel(); break }
         }
-        let report = HDRHarnessReport(source: url.path, mode: "retained original bypass", decodedFrames: decoded,
+        let report = HDRHarnessReport(source: url.path, mode: options.processes ? modeTitle : "retained original bypass", decodedFrames: decoded,
             completedFrames: completed, sourceDimensions: sourceDimensions, presentationDimensions: presentationDimensions,
             firstPTSSeconds: firstPTS, lastPTSSeconds: lastPTS, completedGPUSeconds: gpuSeconds,
             elapsedSeconds: ProcessInfo.processInfo.systemUptime - started, captures: captures,
@@ -187,15 +257,99 @@ final class NativeHDRPlayback {
         return report
     }
 
-    private func surfaceFrame(_ frame: MLXHDRFrame, packed: MLXPixelBuffer) throws -> HDRSurfaceFrame {
+    private func texture(_ packed: MLXPixelBuffer) throws -> (CVMetalTexture, any MTLTexture) {
         var view: CVMetalTexture?
         let status = CVMetalTextureCacheCreateTextureFromImage(nil, textureCache, packed.buffer, nil,
             .rgba16Float, packed.width, packed.height, 0, &view)
         guard status == kCVReturnSuccess, let view, let texture = CVMetalTextureGetTexture(view) else {
             throw MLXMediaError("Cannot bind packed HDR texture: \(status)")
         }
+        return (view, texture)
+    }
+
+    /// Neural processing size when none is given: the source, scaled down to the
+    /// 512×288 pixel budget the shared engine admits, keeping its aspect ratio.
+    private static func processingSize(_ source: MLXVideoFrame) -> (width: Int, height: Int) {
+        let budget = 512.0 * 288.0, pixels = Double(source.width * source.height)
+        guard pixels > budget else { return (source.width, source.height) }
+        let scale = (budget / pixels).squareRoot()
+        return (max(1, Int(Double(source.width) * scale)), max(1, Int(Double(source.height) * scale)))
+    }
+
+    private func pack(_ image: MLXVideoFrame) async throws -> MLXPixelBuffer {
+        let key = "\(image.width)x\(image.height)"
+        if writers[key] == nil { writers[key] = try MLXPixelBufferWriter(width: image.width, height: image.height, halfOutput: true) }
+        return try await writers[key]!.write(image)
+    }
+
+    /// Shows the latest processed frame without processing or resuming playback.
+    private func refreshInspector() {
+        guard let latest, !inspectorPacking else { return }
+        Task { [weak self] in
+            guard let self, let frame = try? await inspectorFrame(latest.result, packedOutput: latest.packed) else { return }
+            onInspectorFrame?(frame)
+        }
+    }
+
+    private static func stageSeconds(_ result: NativeHDRProcessedFrame) -> [(String, Double)] {
+        let t = result.timings
+        return [("proxy", t.proxySeconds), ("motion", t.motionSeconds), ("inference", t.inferenceSeconds),
+                ("reconstruction", t.reconstructionSeconds), ("VSR", t.superResolutionSeconds)].filter { $0.1 > 0 }
+    }
+
+    /// Packs every stage of one processed frame for the inspector. The probe
+    /// reads CPU copies taken here, so pointing at a pixel never touches the GPU.
+    private func inspectorFrame(_ result: NativeHDRProcessedFrame, packedOutput: MLXPixelBuffer) async throws -> HDRInspectorFrame {
+        inspectorPacking = true
+        defer { inspectorPacking = false }
+        var images: [HDRInspectorStage: MLXVideoFrame] = [.original: result.original, .proxy: result.proxy]
+        if result.usedModel { images[.enhanced] = result.enhanced; images[.identity] = result.identity }
+        if let upscaled = result.upscaled { images[.upscaled] = upscaled }
+        var textures: [HDRInspectorStage: any MTLTexture] = [:]
+        var owners: [AnyObject] = [result.source, packedOutput.buffer]
+        var copies: [HDRInspectorStage: (Data, Int, Int)] = [:]
+        for (stage, image) in images {
+            let packed = image === result.output ? packedOutput : try await pack(image)
+            let (view, metal) = try texture(packed)
+            textures[stage] = metal; owners += [packed.buffer, view]
+            copies[stage] = (image.copyRGBData(), image.width, image.height)
+        }
+        let probeData = copies
+        let metadata = result.metadata
+        var notes = ["source \(result.original.width)×\(result.original.height)"
+                     + (result.upscaled.map { " → output \($0.width)×\($0.height)" } ?? "")]
+        if result.historyReset { notes.append("history reset on this frame") }
+        return HDRInspectorFrame(textures: textures, owner: owners as NSArray, frameIndex: Int(metadata.frameIndex),
+            timeSeconds: metadata.time.seconds, referenceWhiteNits: metadata.color.referenceWhiteNits,
+            pixelAspectRatio: metadata.pixelAspectRatio, crop: Self.normalizedCrop(metadata.crop, result.original),
+            transform: metadata.transform, stageSeconds: Self.stageSeconds(result), notes: notes) { stage, point in
+            guard let (data, width, height) = probeData[stage] else { return nil }
+            let x = min(width - 1, max(0, Int(point.x * Double(width))))
+            let y = min(height - 1, max(0, Int(point.y * Double(height))))
+            return data.withUnsafeBytes { raw in
+                let values = raw.bindMemory(to: Float.self)
+                let i = (y * width + x) * 3
+                return SIMD3(values[i], values[i + 1], values[i + 2])
+            }
+        }
+    }
+
+    private static func normalizedCrop(_ crop: CGRect, _ original: MLXVideoFrame) -> CGRect {
+        guard !crop.isEmpty else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
+        let w = CGFloat(original.width), h = CGFloat(original.height)
+        return CGRect(x: crop.minX / w, y: crop.minY / h, width: crop.width / w, height: crop.height / h)
+    }
+
+    private func surfaceFrame(_ frame: MLXHDRFrame, packed: MLXPixelBuffer) throws -> HDRSurfaceFrame {
+        let (view, texture) = try texture(packed)
         let metadata = frame.metadata
         let owner = HDRPackedOwner(original: frame, packed: packed, view: view)
+        // Crop and transform are in source pixels; an upscaled output is larger.
+        let scale = Double(packed.width) / Double(frame.original.width)
+        let crop = CGRect(x: metadata.crop.minX * scale, y: metadata.crop.minY * scale,
+                          width: metadata.crop.width * scale, height: metadata.crop.height * scale)
+        var transform = metadata.transform
+        transform.tx *= scale; transform.ty *= scale
         var sourceColor = metadata.color.sourceTags
         sourceColor["interpretedTransfer"] = String(describing: metadata.color.transfer)
         sourceColor["interpretedPrimaries"] = String(describing: metadata.color.primaries)
@@ -208,8 +362,9 @@ final class NativeHDRPlayback {
         sourceColor["contentLightLevelBase64"] = metadata.color.contentLightLevel?.base64EncodedString()
         return HDRSurfaceFrame(texture: texture, owner: owner, time: metadata.time, duration: metadata.duration,
             sourceID: metadata.sourceID, frameIndex: Int(metadata.frameIndex), generation: metadata.generation,
-            crop: metadata.crop, transform: metadata.transform, pixelAspectRatio: metadata.pixelAspectRatio,
-            referenceWhiteNits: metadata.color.referenceWhiteNits, sourceColor: sourceColor)
+            crop: crop, transform: transform, pixelAspectRatio: metadata.pixelAspectRatio,
+            referenceWhiteNits: metadata.color.referenceWhiteNits, sourceColor: sourceColor,
+            contentKind: options.processes ? "processed" : "original")
     }
 }
 
